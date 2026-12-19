@@ -369,44 +369,76 @@ def _title_slug(order) -> str:
     return _slug(title, max_words=3) or "order"
 
 
-def _render_html_to_pdf(html: str, base_url: str, path: Path) -> None:
-    """Render an Amazon printable order summary HTML page to PDF via Playwright Chromium."""
-    from playwright.sync_api import sync_playwright
+class _PdfRenderer:
+    """Lazy, reusable Playwright Chromium renderer for batch HTML-to-PDF conversion."""
 
-    if re.search(r"<head(\s[^>]*)?>", html, flags=re.IGNORECASE):
-        html = re.sub(
-            r"<head(\s[^>]*)?>",
-            rf'<head\1><base href="{base_url.rstrip("/")}/">',
-            html,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    else:
-        html = f'<head><base href="{base_url.rstrip("/")}/"></head>{html}'
+    def __init__(self) -> None:
+        self._playwright = None
+        self._browser = None
 
-    launch_kwargs: dict[str, Any] = {}
-    for candidate in (
-        os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"),
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ):
-        if candidate and Path(candidate).exists():
-            launch_kwargs["executable_path"] = candidate
-            break
+    def _ensure_browser(self):
+        if self._browser is not None:
+            return self._browser
+        from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(**launch_kwargs)
+        launch_kwargs: dict[str, Any] = {}
+        for candidate in (
+            os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"),
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ):
+            if candidate and Path(candidate).exists():
+                launch_kwargs["executable_path"] = candidate
+                break
+
+        self._playwright = sync_playwright().start()
+        self._browser = self._playwright.chromium.launch(**launch_kwargs)
+        return self._browser
+
+    def render(self, html: str, base_url: str, path: Path) -> None:
+        if re.search(r"<head(\s[^>]*)?>", html, flags=re.IGNORECASE):
+            html = re.sub(
+                r"<head(\s[^>]*)?>",
+                rf'<head\1><base href="{base_url.rstrip("/")}/">',
+                html,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        else:
+            html = f'<head><base href="{base_url.rstrip("/")}/"></head>{html}'
+
+        browser = self._ensure_browser()
+        page = browser.new_page()
         try:
-            page = browser.new_page()
-            page.set_content(html, wait_until="domcontentloaded")
+            try:
+                page.set_content(html, wait_until="load", timeout=15000)
+            except Exception:
+                page.set_content(html, wait_until="domcontentloaded", timeout=15000)
             page.pdf(path=str(path), format="A4", print_background=True)
         finally:
-            browser.close()
+            page.close()
+
+    def close(self) -> None:
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            finally:
+                self._browser = None
+        if self._playwright is not None:
+            try:
+                self._playwright.stop()
+            finally:
+                self._playwright = None
 
 
-def _save_invoices_for_order(client: AmazonOrders, order, output_dir: Path) -> dict:
+def _save_invoices_for_order(
+    client: AmazonOrders,
+    order,
+    output_dir: Path,
+    renderer: Optional[_PdfRenderer] = None,
+) -> dict:
     date = order.order_placed_date.isoformat() if order.order_placed_date else "unknown"
     stem = f"{date}_{order.order_number}_{_title_slug(order)}"
     result: dict[str, Any] = {"order_number": order.order_number, "saved": [], "existing": []}
@@ -447,7 +479,14 @@ def _save_invoices_for_order(client: AmazonOrders, order, output_dir: Path) -> d
         summary_resp = client.amazon_session.get(summary_url)
         html_text = summary_resp.response.text
 
-    _render_html_to_pdf(html_text, client.config.constants.BASE_URL, path)
+    owns_renderer = renderer is None
+    active_renderer = renderer or _PdfRenderer()
+    try:
+        active_renderer.render(html_text, client.config.constants.BASE_URL, path)
+    finally:
+        if owns_renderer:
+            active_renderer.close()
+
     result["saved"].append(str(path))
     result["note"] = "No seller invoice PDF available; rendered printable order summary to PDF."
     return result
@@ -456,6 +495,7 @@ def _save_invoices_for_order(client: AmazonOrders, order, output_dir: Path) -> d
 @mcp.tool()
 def amazon_download_invoices(
     order_id: Optional[str] = None,
+    order_ids: Optional[list[str]] = None,
     year: Optional[int] = None,
     time_filter: Optional[str] = None,
     output_dir: Optional[str] = None,
@@ -464,12 +504,13 @@ def amazon_download_invoices(
     Download invoice PDFs (and credit notes) for Amazon orders. Requires amazon_login to be called first.
 
     For orders without a seller-issued invoice PDF (typical on amazon.com and digital orders), renders
-    Amazon's Printable Order Summary to PDF via Playwright Chromium. Files are named
-    `<date>_<order_number>_<item_hint>_<doc_type>.pdf`; existing files are skipped.
+    Amazon's Printable Order Summary to PDF via Playwright Chromium (reusing one browser instance per call).
+    Files are named `<date>_<order_number>_<item_hint>_<doc_type>.pdf`; existing files are skipped.
 
     Args:
-        order_id: A single Amazon order number. If omitted, all orders for year/time_filter are processed.
-        year: Year to download invoices for (e.g., 2026). Defaults to current year.
+        order_id: A single Amazon order number.
+        order_ids: A list of specific Amazon order numbers to download in one batch.
+        year: Year to download invoices for (e.g., 2026). Defaults to current year when no order_id(s) or time_filter given.
         time_filter: Alternative to year - use "last30" for past 30 days or "months-3" for past 3 months.
         output_dir: Target directory for PDFs. Defaults to ~/Downloads/amazon-invoices.
 
@@ -478,8 +519,14 @@ def amazon_download_invoices(
     """
     def _download():
         client = get_orders_client()
+        requested_ids: list[str] = []
         if order_id:
-            orders = [client.get_order(order_id)]
+            requested_ids.append(order_id)
+        if order_ids:
+            requested_ids.extend(order_ids)
+
+        if requested_ids:
+            orders = [client.get_order(oid) for oid in dict.fromkeys(requested_ids)]
         else:
             kwargs: dict[str, Any] = {}
             if time_filter:
@@ -493,11 +540,15 @@ def amazon_download_invoices(
         target.mkdir(parents=True, exist_ok=True)
 
         results = []
-        for order in orders:
-            try:
-                results.append(_save_invoices_for_order(client, order, target))
-            except Exception as e:
-                results.append({"order_number": order.order_number, "error": str(e)})
+        renderer = _PdfRenderer()
+        try:
+            for order in orders:
+                try:
+                    results.append(_save_invoices_for_order(client, order, target, renderer=renderer))
+                except Exception as e:
+                    results.append({"order_number": order.order_number, "error": str(e)})
+        finally:
+            renderer.close()
         return {"output_dir": str(target), "orders": results}
 
     try:

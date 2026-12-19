@@ -106,8 +106,9 @@ Search orders by item title.
 Download invoice PDFs (and credit notes) for one order or all orders in a period. When no seller invoice PDF is available (typical on `amazon.com` and digital orders), renders Amazon's Printable Order Summary to PDF using Playwright Chromium. Existing files are skipped.
 
 **Parameters:**
-- `order_id` (optional): A single order number. If omitted, processes all orders matching `year` or `time_filter`.
-- `year` (optional): Year to download invoices for. Defaults to current year.
+- `order_id` (optional): A single order number.
+- `order_ids` (optional): A list of specific order numbers to download in one batch (reuses one Chromium instance).
+- `year` (optional): Year to download invoices for. Defaults to current year when `order_id`/`order_ids`/`time_filter` are omitted.
 - `time_filter` (optional): Alternative to `year` (`"last30"` or `"months-3"`).
 - `output_dir` (optional): Target directory. Defaults to `~/Downloads/amazon-invoices`.
 
