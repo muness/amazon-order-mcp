@@ -7,8 +7,16 @@ An MCP (Model Context Protocol) server that wraps the [amazon-orders](https://gi
 ```bash
 git clone https://github.com/muness/amazon-order-mcp.git
 cd amazon-order-mcp
-pip install -e .
+uv sync
 ```
+
+For Amazon's JS sign-in challenge, establish a persisted cookie session once via browser:
+
+```bash
+uv run amazon-orders login --browser
+```
+
+After that, `amazon_login()` reuses the persisted session cookies automatically.
 
 Or install dependencies directly:
 

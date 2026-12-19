@@ -3,19 +3,31 @@
 
 import os
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Any
 
-# Fix asyncio nested event loop issue
-import nest_asyncio
-nest_asyncio.apply()
+# Run blocking amazon-orders/Playwright Sync API work off FastMCP's asyncio event loop thread
+_worker_executor = ThreadPoolExecutor(max_workers=1)
+
+
+def _run_in_worker(fn, *args, **kwargs):
+    return _worker_executor.submit(fn, *args, **kwargs).result()
 
 from mcp.server.fastmcp import FastMCP
 from dotenv import load_dotenv
 
-from amazonorders.session import AmazonSession, IODefault
+from amazonorders.session import AmazonSession
 from amazonorders.orders import AmazonOrders
+try:
+    from amazonorders.session import IODefault
+except ImportError:
+    from amazonauth.session import IODefault
+try:
+    from amazonorders.conf import AmazonOrdersConfig
+except ImportError:
+    AmazonOrdersConfig = None
 
 # Load .env from current directory if it exists
 load_dotenv()
@@ -64,7 +76,7 @@ def get_orders_client(otp_code: Optional[str] = None, debug: bool = False) -> Am
 
     username = os.environ.get("AMAZON_USERNAME")
     password = os.environ.get("AMAZON_PASSWORD")
-    otp_secret = os.environ.get("AMAZON_OTP_SECRET")
+    otp_secret = os.environ.get("AMAZON_OTP_SECRET_KEY") or os.environ.get("AMAZON_OTP_SECRET")
 
     if not username or not password:
         raise ValueError(
@@ -74,12 +86,30 @@ def get_orders_client(otp_code: Optional[str] = None, debug: bool = False) -> Am
 
     io_handler = MCPIOHandler(otp_code=otp_code)
 
+    session_kwargs: dict[str, Any] = {
+        "otp_secret_key": otp_secret,
+        "io": io_handler,
+        "debug": debug,
+    }
+    if AmazonOrdersConfig is not None:
+        try:
+            import playwright  # noqa: F401
+            config = AmazonOrdersConfig(
+                data={
+                    "auth_forms_classes": [
+                        "amazonauth.contrib.browser.playwright.PlaywrightAcicForm",
+                        "amazonauth.contrib.browser.playwright.PlaywrightJSAuthForm",
+                    ]
+                }
+            )
+            session_kwargs["config"] = config
+        except ImportError:
+            pass
+
     _session = AmazonSession(
         username,
         password,
-        otp_secret_key=otp_secret,
-        io=io_handler,
-        debug=debug,
+        **session_kwargs,
     )
 
     try:
@@ -117,7 +147,7 @@ def amazon_login(otp_code: Optional[str] = None, debug: bool = False) -> str:
     _session = None
 
     try:
-        get_orders_client(otp_code=otp_code, debug=debug)
+        _run_in_worker(get_orders_client, otp_code=otp_code, debug=debug)
         return "Successfully logged in to Amazon."
     except OTPRequiredError:
         _pending_otp_request = True
@@ -228,21 +258,24 @@ def amazon_get_order_history(
     Returns:
         JSON string containing list of orders with their details.
     """
-    try:
+    def _fetch():
         client = get_orders_client()
+        kwargs = {"full_details": full_details}
+
+        if time_filter:
+            kwargs["time_filter"] = time_filter
+        elif year:
+            kwargs["year"] = year
+        else:
+            kwargs["year"] = datetime.now().year
+
+        get_orders_fn = getattr(client, "get_orders", None) or client.get_order_history
+        return get_orders_fn(**kwargs)
+
+    try:
+        orders = _run_in_worker(_fetch)
     except Exception as e:
         return _handle_auth_error(e)
-
-    kwargs = {"full_details": full_details}
-
-    if time_filter:
-        kwargs["time_filter"] = time_filter
-    elif year:
-        kwargs["year"] = year
-    else:
-        kwargs["year"] = datetime.now().year
-
-    orders = client.get_order_history(**kwargs)
 
     result = [order_to_dict(order) for order in orders]
 
@@ -261,11 +294,9 @@ def amazon_get_order(order_id: str) -> str:
         JSON string containing the order details.
     """
     try:
-        client = get_orders_client()
+        order = _run_in_worker(lambda: get_orders_client().get_order(order_id))
     except Exception as e:
         return _handle_auth_error(e)
-
-    order = client.get_order(order_id)
 
     return json.dumps(order_to_dict(order), indent=2)
 
@@ -287,21 +318,24 @@ def amazon_search_orders(
     Returns:
         JSON string containing matching orders.
     """
-    try:
+    def _search():
         client = get_orders_client()
+        kwargs = {"full_details": True}  # Need full details to search items
+
+        if time_filter:
+            kwargs["time_filter"] = time_filter
+        elif year:
+            kwargs["year"] = year
+        else:
+            kwargs["year"] = datetime.now().year
+
+        get_orders_fn = getattr(client, "get_orders", None) or client.get_order_history
+        return get_orders_fn(**kwargs)
+
+    try:
+        orders = _run_in_worker(_search)
     except Exception as e:
         return _handle_auth_error(e)
-
-    kwargs = {"full_details": True}  # Need full details to search items
-
-    if time_filter:
-        kwargs["time_filter"] = time_filter
-    elif year:
-        kwargs["year"] = year
-    else:
-        kwargs["year"] = datetime.now().year
-
-    orders = client.get_order_history(**kwargs)
 
     search_lower = search_term.lower()
     matching_orders = []

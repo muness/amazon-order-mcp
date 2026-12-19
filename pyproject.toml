@@ -4,8 +4,8 @@ version = "0.1.0"
 description = "MCP server wrapper for amazon-orders library"
 requires-python = ">=3.10"
 dependencies = [
-    "mcp[cli]>=1.2.0",
-    "amazon-orders>=4.0.0",
+    "mcp[cli]>=1.2.0,<2",
+    "amazon-orders[browser]>=6.0.0",
     "python-dotenv>=1.0.0",
     "nest-asyncio>=1.6.0",
 ]
