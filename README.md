@@ -35,6 +35,12 @@ export AMAZON_PASSWORD="your-amazon-password"
 
 Or create a `.env` file in the project directory.
 
+For non-US Amazon stores supported by `amazon-orders` 6.x (such as `amazon.de`, `amazon.co.uk`, `amazon.ca`, etc.), optionally set `AMAZON_DOMAIN` (or `AMAZON_BASE_URL`):
+
+```bash
+export AMAZON_DOMAIN="amazon.de"
+```
+
 ## Claude Code / Claude Desktop Configuration
 
 Add to your MCP config (`.mcp.json` or `claude_desktop_config.json`):
@@ -94,6 +100,16 @@ Search orders by item title.
 - `search_term` (required): Text to search for in item titles.
 - `year` (optional): Year to search in.
 - `time_filter` (optional): Time filter instead of year.
+
+### `amazon_download_invoices`
+
+Download invoice PDFs (and credit notes) for one order or all orders in a period. When no seller invoice PDF is available (typical on `amazon.com` and digital orders), renders Amazon's Printable Order Summary to PDF using Playwright Chromium. Existing files are skipped.
+
+**Parameters:**
+- `order_id` (optional): A single order number. If omitted, processes all orders matching `year` or `time_filter`.
+- `year` (optional): Year to download invoices for. Defaults to current year.
+- `time_filter` (optional): Alternative to `year` (`"last30"` or `"months-3"`).
+- `output_dir` (optional): Target directory. Defaults to `~/Downloads/amazon-invoices`.
 
 ## Important Notes
 

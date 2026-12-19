@@ -3,6 +3,7 @@
 
 import os
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,9 @@ load_dotenv()
 
 # Initialize MCP server
 mcp = FastMCP(name="amazon-orders")
+
+DEFAULT_INVOICE_DIR = Path.home() / "Downloads" / "amazon-invoices"
+UMLAUTS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue"})
 
 # Global session cache
 _session: Optional[AmazonSession] = None
@@ -92,19 +96,21 @@ def get_orders_client(otp_code: Optional[str] = None, debug: bool = False) -> Am
         "debug": debug,
     }
     if AmazonOrdersConfig is not None:
+        config_data: dict[str, Any] = {}
+        domain = os.environ.get("AMAZON_DOMAIN") or os.environ.get("AMAZON_BASE_URL")
+        if domain:
+            config_data["domain"] = domain
         try:
             import playwright  # noqa: F401
-            config = AmazonOrdersConfig(
-                data={
-                    "auth_forms_classes": [
-                        "amazonauth.contrib.browser.playwright.PlaywrightAcicForm",
-                        "amazonauth.contrib.browser.playwright.PlaywrightJSAuthForm",
-                    ]
-                }
-            )
-            session_kwargs["config"] = config
+            config_data["auth_forms_classes"] = [
+                "amazonauth.contrib.browser.playwright.PlaywrightAcicForm",
+                "amazonauth.contrib.browser.playwright.PlaywrightJSAuthForm",
+                "amazonauth.contrib.browser.playwright.PlaywrightManualWafForm",
+            ]
         except ImportError:
             pass
+        if config_data:
+            session_kwargs["config"] = AmazonOrdersConfig(data=config_data)
 
     _session = AmazonSession(
         username,
@@ -350,6 +356,156 @@ def amazon_search_orders(
     result = [order_to_dict(order) for order in matching_orders]
 
     return json.dumps(result, indent=2)
+
+
+def _slug(text: str, max_words: Optional[int] = None) -> str:
+    words = re.findall(r"[a-z0-9]+", text.translate(UMLAUTS).lower())
+    return "-".join(words[:max_words])
+
+
+def _title_slug(order) -> str:
+    """Short hint of what was ordered, from the first item's title."""
+    title = next((item.title for item in (getattr(order, "items", None) or []) if item.title), "")
+    return _slug(title, max_words=3) or "order"
+
+
+def _render_html_to_pdf(html: str, base_url: str, path: Path) -> None:
+    """Render an Amazon printable order summary HTML page to PDF via Playwright Chromium."""
+    from playwright.sync_api import sync_playwright
+
+    if re.search(r"<head(\s[^>]*)?>", html, flags=re.IGNORECASE):
+        html = re.sub(
+            r"<head(\s[^>]*)?>",
+            rf'<head\1><base href="{base_url.rstrip("/")}/">',
+            html,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        html = f'<head><base href="{base_url.rstrip("/")}/"></head>{html}'
+
+    launch_kwargs: dict[str, Any] = {}
+    for candidate in (
+        os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"),
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ):
+        if candidate and Path(candidate).exists():
+            launch_kwargs["executable_path"] = candidate
+            break
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(**launch_kwargs)
+        try:
+            page = browser.new_page()
+            page.set_content(html, wait_until="domcontentloaded")
+            page.pdf(path=str(path), format="A4", print_background=True)
+        finally:
+            browser.close()
+
+
+def _save_invoices_for_order(client: AmazonOrders, order, output_dir: Path) -> dict:
+    date = order.order_placed_date.isoformat() if order.order_placed_date else "unknown"
+    stem = f"{date}_{order.order_number}_{_title_slug(order)}"
+    result: dict[str, Any] = {"order_number": order.order_number, "saved": [], "existing": []}
+
+    invoices = client.get_invoices(order.order_number)
+    pdf_invoices = [inv for inv in invoices if inv.format == "pdf" and inv.link]
+
+    if pdf_invoices:
+        used_names: set[str] = set()
+        for index, inv in enumerate(pdf_invoices, start=1):
+            base_name = _slug(inv.name or "") or ("credit-note" if inv.is_credit_note else "invoice")
+            name = base_name if base_name not in used_names else f"{base_name}-{index}"
+            used_names.add(name)
+            path = output_dir / f"{stem}_{name}.pdf"
+            if path.exists():
+                result["existing"].append(str(path))
+                continue
+            content = client.download_invoice(inv)
+            if not content.startswith(b"%PDF"):
+                raise ValueError(f"Invoice {inv.name} for {order.order_number} did not return a PDF")
+            path.write_bytes(content)
+            result["saved"].append(str(path))
+        return result
+
+    # Fallback when seller/region has no direct invoice PDF (typical on amazon.com and digital orders):
+    # download Amazon's Printable Order Summary HTML and print it to PDF via Playwright.
+    path = output_dir / f"{stem}_order-summary.pdf"
+    if path.exists():
+        result["existing"].append(str(path))
+        return result
+
+    html_invoice = next((inv for inv in invoices if inv.format == "html" and inv.link), None)
+    if html_invoice is not None:
+        html_bytes = client.download_invoice(html_invoice)
+        html_text = html_bytes.decode("utf-8", errors="replace")
+    else:
+        summary_url = f"{client.config.constants.ORDER_INVOICE_URL}?orderID={order.order_number}"
+        summary_resp = client.amazon_session.get(summary_url)
+        html_text = summary_resp.response.text
+
+    _render_html_to_pdf(html_text, client.config.constants.BASE_URL, path)
+    result["saved"].append(str(path))
+    result["note"] = "No seller invoice PDF available; rendered printable order summary to PDF."
+    return result
+
+
+@mcp.tool()
+def amazon_download_invoices(
+    order_id: Optional[str] = None,
+    year: Optional[int] = None,
+    time_filter: Optional[str] = None,
+    output_dir: Optional[str] = None,
+) -> str:
+    """
+    Download invoice PDFs (and credit notes) for Amazon orders. Requires amazon_login to be called first.
+
+    For orders without a seller-issued invoice PDF (typical on amazon.com and digital orders), renders
+    Amazon's Printable Order Summary to PDF via Playwright Chromium. Files are named
+    `<date>_<order_number>_<item_hint>_<doc_type>.pdf`; existing files are skipped.
+
+    Args:
+        order_id: A single Amazon order number. If omitted, all orders for year/time_filter are processed.
+        year: Year to download invoices for (e.g., 2026). Defaults to current year.
+        time_filter: Alternative to year - use "last30" for past 30 days or "months-3" for past 3 months.
+        output_dir: Target directory for PDFs. Defaults to ~/Downloads/amazon-invoices.
+
+    Returns:
+        JSON string listing saved, existing, and failed files per order.
+    """
+    def _download():
+        client = get_orders_client()
+        if order_id:
+            orders = [client.get_order(order_id)]
+        else:
+            kwargs: dict[str, Any] = {}
+            if time_filter:
+                kwargs["time_filter"] = time_filter
+            else:
+                kwargs["year"] = year or datetime.now().year
+            get_orders_fn = getattr(client, "get_orders", None) or client.get_order_history
+            orders = get_orders_fn(**kwargs)
+
+        target = Path(output_dir).expanduser() if output_dir else DEFAULT_INVOICE_DIR
+        target.mkdir(parents=True, exist_ok=True)
+
+        results = []
+        for order in orders:
+            try:
+                results.append(_save_invoices_for_order(client, order, target))
+            except Exception as e:
+                results.append({"order_number": order.order_number, "error": str(e)})
+        return {"output_dir": str(target), "orders": results}
+
+    try:
+        payload = _run_in_worker(_download)
+    except Exception as e:
+        return _handle_auth_error(e)
+
+    return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
 def main():
