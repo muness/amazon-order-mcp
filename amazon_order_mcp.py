@@ -186,7 +186,7 @@ def order_to_dict(order) -> dict:
     result = {
         "order_number": order.order_number,
         "order_placed_date": str(order.order_placed_date) if order.order_placed_date else None,
-        "grand_total": str(order.grand_total) if order.grand_total else None,
+        "grand_total": str(order.grand_total) if order.grand_total is not None else None,
     }
 
     # Add optional fields if available
@@ -220,7 +220,7 @@ def item_to_dict(item) -> dict:
     """Convert an Item object to a serializable dictionary."""
     return {
         "title": item.title,
-        "price": str(item.price) if item.price else None,
+        "price": str(item.price) if item.price is not None else None,
         "quantity": item.quantity,
         "link": item.link,
         "seller": getattr(item.seller, "name", None) if hasattr(item, "seller") and item.seller else None,
